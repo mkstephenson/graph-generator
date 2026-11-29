@@ -1,85 +1,96 @@
-﻿using System.Numerics;
+﻿using System.Globalization;
+using System.Numerics;
 using SkiaSharp;
 using System.Text.Json;
+using System.Collections;
+using System.Collections.Concurrent;
 
+int mapSize = ParsePositiveIntArg(args, 0, 2048, "mapSize");
+const int mapNodeClusterDivisor = 8;
+float scale = ParseFloatArg(args, 2, 20.0f, "scale");
 const int mapBuffer = 2;
-const int mapWidth = 512 + (mapBuffer * 2);
-const int mapHeight = 512 + (mapBuffer * 2);
+int mapWidth = mapSize + (mapBuffer * 2);
+int mapHeight = mapSize + (mapBuffer * 2);
 const float radiusAroundInitialPointForPossibleCoord = 0.6f;
-const float radiusAroundPositionForConnection = 5f;
-const float scale = 20.0f;
-const int mapNodeClusterSize = 64;
+float radiusAroundPositionForConnection = 0.5f * scale;
+int mapNodeClusterSize = (mapSize + mapNodeClusterDivisor - 1) / mapNodeClusterDivisor;
 
-List<Node>[,] mapNodeClusters = new List<Node>[mapNodeClusterSize, mapNodeClusterSize];
+Console.WriteLine($"mapSize: {mapSize}, mapNodeClusterDivisor: {mapNodeClusterDivisor}, scale: {scale}");
+
+ConcurrentDictionary<Guid, Node>[,] mapNodeClusters = new ConcurrentDictionary<Guid, Node>[mapNodeClusterSize, mapNodeClusterSize];
+
 for (int i = 0; i < mapNodeClusterSize; i++)
 {
   for (int j = 0; j < mapNodeClusterSize; j++)
   {
     mapNodeClusters[i, j] = [];
   }
-}
+};
 
-for (int x = mapBuffer; x <= mapWidth - mapBuffer; x++)
+Console.WriteLine("Generating nodes");
+
+Parallel.For(0, mapSize, x =>
 {
-  for (int y = mapBuffer; y <= mapHeight - mapBuffer; y++)
+  for (int y = 0; y < mapSize; y++)
   {
     float xModifier = GetNextRandomPositionModifier();
     float yModifier = GetNextRandomPositionModifier();
-    var newPos = new Vector2(xModifier + x, yModifier + y) * scale;
-    var newNode = new Node(Guid.NewGuid(), newPos, []);
-    int firstDimension = (int)newPos.X / (int)(mapWidth * scale / (mapNodeClusterSize - 1));
-    int secondDimension = (int)newPos.Y / (int)(mapHeight * scale / (mapNodeClusterSize - 1));
-    mapNodeClusters[firstDimension, secondDimension].Add(newNode);
-    Console.WriteLine($"Generated node at {x}:{y} ({newPos * scale})");
+    var newNode = new Node(Guid.NewGuid(),
+                           new Vector2(x + mapBuffer + xModifier,
+                                       y + mapBuffer + yModifier) * scale,
+                                       []);
+    int firstDimension = x / mapNodeClusterDivisor;
+    int secondDimension = y / mapNodeClusterDivisor;
+    mapNodeClusters[firstDimension, secondDimension].TryAdd(newNode.Id, newNode);
   }
-}
+});
 
-for (int i = 0; i < mapNodeClusterSize; i++)
+foreach (var cluster in mapNodeClusters)
 {
-  for (int j = 0; j < mapNodeClusterSize; j++)
+  if (cluster.IsEmpty)
   {
-    Console.WriteLine($"Removing redundant nodes at {i}:{j}");
-    int loopCount = 0;
-    bool removed = false;
-    do
-    {
-      Console.WriteLine($"Loop {++loopCount}");
-      removed = false;
-      List<Node> relevantNodes = [.. mapNodeClusters[i, j]];
-
-      AddRelevantNodeClusters(mapNodeClusterSize, mapNodeClusters, i, j, relevantNodes);
-
-      List<Node> processedNodes = [];
-      List<Node> toRemove = [];
-      foreach (var node in mapNodeClusters[i, j])
-      {
-        if (processedNodes.Contains(node))
-        {
-          continue;
-        }
-        
-        List<Node> nearbyNodes = [.. relevantNodes.Where(n => n != node && Vector2.Distance(n.Position, node.Position) <= 20f)];
-        if (nearbyNodes.Count != 0)
-        {
-          toRemove.Add(node);
-          processedNodes.AddRange(nearbyNodes);
-          removed = true;
-        }
-      }
-      mapNodeClusters[i, j].RemoveAll(toRemove.Contains);
-    } while (removed);
+    Console.WriteLine("Found an empty cluster");
   }
 }
+
+List<int> sizes = [];
+var enumerator = mapNodeClusters.GetEnumerator();
+while (enumerator.MoveNext())
+{
+  if (enumerator.Current is IDictionary cluster)
+  {
+    sizes.Add(cluster.Count);
+  }
+}
+
+Console.WriteLine($"Cleaning up nodes, average cluster size: {sizes.Average()}");
+
+CleanUpExtraNodes(mapNodeClusterSize, mapNodeClusters, radiusAroundPositionForConnection);
+
+sizes.Clear();
+enumerator.Reset();
+while (enumerator.MoveNext())
+{
+  if (enumerator.Current is IDictionary cluster)
+  {
+    sizes.Add(cluster.Count);
+  }
+}
+
+Console.WriteLine($"Finished cleaning up nodes, average cluster size is now: {sizes.Average()}");
+
+Console.WriteLine("Building node relationships");
 
 Parallel.For(0, mapNodeClusterSize, i =>
+// for (int i = 0; i < mapNodeClusterSize; i++)
 {
   for (int j = 0; j < mapNodeClusterSize; j++)
   {
-    List<Node> relevantNodes = [.. mapNodeClusters[i, j]];
+    List<Node> relevantNodes = [.. mapNodeClusters[i, j].Values];
 
     AddRelevantNodeClusters(mapNodeClusterSize, mapNodeClusters, i, j, relevantNodes);
 
-    foreach (var node in mapNodeClusters[i, j])
+    foreach (var node in mapNodeClusters[i, j].Values)
     {
       List<Node> neighboringNodes = [];
       float radius = 0;
@@ -91,12 +102,24 @@ Parallel.For(0, mapNodeClusterSize, i =>
                                                && Vector2.Distance(n.Position, node.Position) < radius)];
       } while (neighboringNodes.Count < 2);
 
-      node.Nodes.AddRange(neighboringNodes);
+      node.Nodes.AddRange(neighboringNodes.Take(5));
     }
-
-    Console.WriteLine($"Processed cluster {i}:{j}");
   }
 });
+
+sizes.Clear();
+enumerator.Reset();
+while (enumerator.MoveNext())
+{
+  if (enumerator.Current is IDictionary<Guid, Node> cluster)
+  {
+    sizes.AddRange(cluster.Select(c => c.Value.Nodes.Count));
+  }
+}
+
+Console.WriteLine($"Average connection count {sizes.Average()}");
+
+Console.WriteLine("Writing to JSON and SVG");
 
 using var mapJsonFileStream = File.Create("map.json");
 using var mapJsonStream = new Utf8JsonWriter(mapJsonFileStream);
@@ -146,7 +169,7 @@ void ApplySomethingToAllNodes(Action<Node> action)
   {
     for (int j = 0; j < mapNodeClusterSize; j++)
     {
-      foreach (var node in mapNodeClusters[i, j])
+      foreach (var node in mapNodeClusters[i, j].Values)
       {
         action(node);
       }
@@ -161,7 +184,7 @@ static float GetNextRandomPositionModifier()
   return modifier * sign;
 }
 
-static void AddRelevantNodeClusters(int mapNodeClusterSize, List<Node>[,] mapNodeClusters, int i, int j, List<Node> relevantNodes)
+static void AddRelevantNodeClusters(int mapNodeClusterSize, ConcurrentDictionary<Guid, Node>[,] mapNodeClusters, int i, int j, List<Node> relevantNodes)
 {
   // Left side of cluster
   if (i - 1 >= 0)
@@ -169,29 +192,29 @@ static void AddRelevantNodeClusters(int mapNodeClusterSize, List<Node>[,] mapNod
     // Top left
     if (j - 1 >= 0)
     {
-      relevantNodes.AddRange(mapNodeClusters[i - 1, j - 1]);
+      relevantNodes.AddRange(mapNodeClusters[i - 1, j - 1].Values);
     }
 
     // Mid left
-    relevantNodes.AddRange(mapNodeClusters[i - 1, j]);
+    relevantNodes.AddRange(mapNodeClusters[i - 1, j].Values);
 
     // Bottom left
     if (j + 1 < mapNodeClusterSize)
     {
-      relevantNodes.AddRange(mapNodeClusters[i - 1, j + 1]);
+      relevantNodes.AddRange(mapNodeClusters[i - 1, j + 1].Values);
     }
   }
 
   // Top mid
   if (j - 1 >= 0)
   {
-    relevantNodes.AddRange(mapNodeClusters[i, j - 1]);
+    relevantNodes.AddRange(mapNodeClusters[i, j - 1].Values);
   }
 
   // Bottom mid
   if (j + 1 < mapNodeClusterSize)
   {
-    relevantNodes.AddRange(mapNodeClusters[i, j + 1]);
+    relevantNodes.AddRange(mapNodeClusters[i, j + 1].Values);
   }
 
   // Right side of cluster
@@ -200,18 +223,103 @@ static void AddRelevantNodeClusters(int mapNodeClusterSize, List<Node>[,] mapNod
     // Top right
     if (j - 1 >= 0)
     {
-      relevantNodes.AddRange(mapNodeClusters[i + 1, j - 1]);
+      relevantNodes.AddRange(mapNodeClusters[i + 1, j - 1].Values);
     }
 
     // Mid right
-    relevantNodes.AddRange(mapNodeClusters[i + 1, j]);
+    relevantNodes.AddRange(mapNodeClusters[i + 1, j].Values);
 
     // Bottom right
     if (j + 1 < mapNodeClusterSize)
     {
-      relevantNodes.AddRange(mapNodeClusters[i + 1, j + 1]);
+      relevantNodes.AddRange(mapNodeClusters[i + 1, j + 1].Values);
     }
   }
+}
+
+static void CleanUpExtraNodes(int mapNodeClusterSize, ConcurrentDictionary<Guid, Node>[,] mapNodeClusters, float radiusAroundPositionForConnection)
+{
+  Parallel.For(0, (mapNodeClusterSize + 1) / 2, i =>
+  {
+    i *= 2;
+    for (int j = 0; j < mapNodeClusterSize; j++)
+    {
+      CleanUpCluster(mapNodeClusterSize, mapNodeClusters, i, j, radiusAroundPositionForConnection);
+    }
+  });
+
+  Parallel.For(0, mapNodeClusterSize / 2, i =>
+  {
+    i = (i * 2) + 1;
+    for (int j = 0; j < mapNodeClusterSize; j++)
+    {
+      CleanUpCluster(mapNodeClusterSize, mapNodeClusters, i, j, radiusAroundPositionForConnection);
+    }
+  });
+}
+
+static void CleanUpCluster(int mapNodeClusterSize, ConcurrentDictionary<Guid, Node>[,] mapNodeClusters, int i, int j, float radiusAroundPositionForConnection)
+{
+  // Console.WriteLine($"Removing redundant nodes at {i}:{j}");
+  bool removed = false;
+  var currentCluster = mapNodeClusters[i, j];
+  do
+  {
+    removed = false;
+    List<Node> relevantNodes = [.. currentCluster.Values];
+
+    AddRelevantNodeClusters(mapNodeClusterSize, mapNodeClusters, i, j, relevantNodes);
+
+    List<Node> processedNodes = [];
+    List<Node> toRemove = [];
+    foreach (var node in currentCluster.Values)
+    {
+      relevantNodes.RemoveAll(n => n == null);
+
+      if (processedNodes.Contains(node))
+      {
+        continue;
+      }
+
+      List<Node> nearbyNodes = [.. relevantNodes.Where(n => n != node && Vector2.Distance(n.Position, node.Position) <= radiusAroundPositionForConnection)];
+      if (nearbyNodes.Count != 0)
+      {
+        toRemove.Add(node);
+        processedNodes.AddRange(nearbyNodes);
+        removed = true;
+      }
+    }
+    foreach (var nodeToRemove in toRemove)
+    {
+      currentCluster.Remove(nodeToRemove.Id, out var _);
+    }
+  } while (removed);
+}
+
+static int ParsePositiveIntArg(string[] args, int index, int defaultValue, string name)
+{
+  if (args.Length > index)
+  {
+    if (int.TryParse(args[index], out int value) && value > 0)
+    {
+      return value;
+    }
+    Console.WriteLine($"Invalid {name} '{args[index]}', using default of {defaultValue}");
+  }
+  return defaultValue;
+}
+
+static float ParseFloatArg(string[] args, int index, float defaultValue, string name)
+{
+  if (args.Length > index)
+  {
+    if (float.TryParse(args[index], NumberStyles.Float, CultureInfo.InvariantCulture, out float value))
+    {
+      return value;
+    }
+    Console.WriteLine($"Invalid {name} '{args[index]}', using default of {defaultValue}");
+  }
+  return defaultValue;
 }
 
 record class Node(Guid Id, Vector2 Position, List<Node> Nodes);
